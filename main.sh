@@ -1,12 +1,11 @@
-
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly PROGRAM="Sequaia"
-readonly VERSION="2.0.0"
+readonly PROGRAM="Sequoia"
+readonly VERSION="3.0.0"
 readonly DESCRIPTION="Sequoia OpenPGP Administration Utility"
 
 readonly EXIT_SUCCESS=0
@@ -26,6 +25,7 @@ JSON=0
 
 OUTPUT=""
 LOG_FILE=""
+LOG_READY=0
 WORK_DIR=""
 ACTIVE_TEMP=""
 START_TIME="${EPOCHSECONDS:-0}"
@@ -46,11 +46,11 @@ log() {
 
     entry="$(timestamp) [$level] $message"
 
-    if [[ -n "$LOG_FILE" ]]; then
-        printf '%s\n' "$entry" >> "$LOG_FILE"
+    if [[ -n "$LOG_FILE" && "$LOG_READY" == 1 ]]; then
+        printf '%s\n' "$entry" >&3
     fi
 
-    if (( QUIET == 0 )); then
+    if (( QUIET == 0 )) || [[ "$level" == ERROR ]]; then
         case "$level" in
             ERROR|WARN)
                 printf '%s\n' "$entry" >&2
@@ -80,7 +80,7 @@ cleanup() {
 
     for file in "${TEMP_FILES[@]}"; do
         if [[ -n "$file" && -e "$file" ]]; then
-            rm -f -- "$file" || true
+            rm -rf -- "$file" || true
         fi
     done
 
@@ -166,8 +166,12 @@ require_command() {
 
 require_sq() {
     require_command sq
+    local version
+    version="$(sq --version 2>/dev/null)" ||
+        die "$EXIT_DEPENDENCY" "sq version probe failed"
+    [[ "$version" == *sequoia* || "$version" == *Sequoia* ]] ||
+        die "$EXIT_DEPENDENCY" "sq is not identified as Sequoia OpenPGP"
 }
-
 require_file() {
     local file="$1"
 
@@ -247,20 +251,14 @@ validate_output() {
 
 make_temp() {
     local destination="$1"
-    local parent
-    local temp
-
-    parent="$(dirname -- "$destination")"
-
-    temp="$(mktemp "$parent/.sequaia.XXXXXXXX")" ||
-        die "$EXIT_OUTPUT" "Cannot create temporary file"
-
-    TEMP_FILES+=("$temp")
-    ACTIVE_TEMP="$temp"
-
-    printf '%s\n' "$temp"
+    local variable="$2"
+    local parent stage
+    parent="$(dirname -- "$destination")" || die "$EXIT_OUTPUT" "Cannot resolve parent"
+    stage="$(mktemp -d -- "$parent/.sequoia.XXXXXXXX")" ||
+        die "$EXIT_OUTPUT" "Cannot create private staging directory"
+    TEMP_FILES+=("$stage")
+    printf -v "$variable" '%s/payload' "$stage"
 }
-
 commit_output() {
     local temporary="$1"
     local destination="$2"
@@ -280,10 +278,9 @@ commit_output() {
             die "$EXIT_OUTPUT" "Output appeared during operation"
         fi
 
-        ln -- "$temporary" "$destination" ||
+        ln -T -- "$temporary" "$destination" ||
             die "$EXIT_OUTPUT" "Cannot commit output"
 
-        rm -f -- "$temporary"
     fi
 }
 
@@ -295,7 +292,15 @@ run_sq() {
         return 0
     fi
 
-    sq "$@"
+    local -a args=("$@")
+    local help_text
+    if [[ "${args[0]}" == verify ]] && help_text="$(sq verify --help 2>/dev/null)" && [[ "$help_text" == *--signature-file* ]]; then
+        local i
+        for i in "${!args[@]}"; do
+            [[ "${args[i]}" != --detached ]] || args[i]=--signature-file
+        done
+    fi
+    sq "${args[@]}" >&2
 }
 
 json_escape() {
@@ -316,18 +321,33 @@ result() {
     local path="${3:-}"
 
     if (( JSON == 1 )); then
-        printf '{"program":"%s","version":"%s","operation":"%s","status":"%s","path":"%s"}\n' \
-            "$(json_escape "$PROGRAM")" \
-            "$(json_escape "$VERSION")" \
-            "$(json_escape "$operation")" \
-            "$(json_escape "$status")" \
-            "$(json_escape "$path")"
+        python3 -c 'import json,sys; print(json.dumps(dict(zip(("program","version","operation","status","path"),sys.argv[1:]))))' "$PROGRAM" "$VERSION" "$operation" "$status" "$path"
     else
         printf '%s: %s\n' "$operation" "$status"
 
         if [[ -n "$path" ]]; then
             printf 'Output: %s\n' "$path"
         fi
+    fi
+}
+
+
+protect_log() {
+    [[ -n "$LOG_FILE" ]] || return 0
+    (( DRY_RUN == 0 )) || return 0
+    local path
+    for path in "$@"; do
+        [[ "$(realpath -m -- "$path")" != "$(realpath -m -- "$LOG_FILE")" ]] ||
+            die "$EXIT_OUTPUT" "Log collides with operation path"
+    done
+    if (( LOG_READY == 0 )); then
+        require_parent "$LOG_FILE"
+        set -o noclobber
+        if ! exec 3> "$LOG_FILE"; then
+            die "$EXIT_OUTPUT" "Log must be a new file"
+        fi
+        set +o noclobber
+        LOG_READY=1
     fi
 }
 
@@ -382,17 +402,19 @@ generate_key() {
 
     validate_output "/dev/null" "$key"
     validate_output "/dev/null" "$cert"
+    [[ "$key" != "$cert" ]] || die "$EXIT_OUTPUT" "Key and certificate collide"
+    (( FORCE == 0 )) || die "$EXIT_USAGE" "Key generation does not support --force"
 
     if (( DRY_RUN == 1 )); then
         result generate planned "$key"
         return
     fi
 
-    temp_key="$(make_temp "$key")"
-    temp_cert="$(make_temp "$cert")"
+    make_temp "$key" temp_key
+    make_temp "$cert" temp_cert
 
-    rm -f -- "$temp_key" "$temp_cert"
 
+    protect_log "$key" "$cert"
     log INFO "Generating OpenPGP key"
 
     if ! run_sq key generate \
@@ -415,8 +437,9 @@ generate_key() {
     [[ -s "$temp_cert" ]] ||
         die "$EXIT_CRYPTO" "Extracted certificate is empty"
 
-    commit_output "$temp_cert" "$cert" 644
+    # Publish the secret first; preserve it if certificate publication fails.
     commit_output "$temp_key" "$key" 600
+    commit_output "$temp_cert" "$cert" 644
 
     result generate success "$key"
 
@@ -431,20 +454,23 @@ encrypt_file() {
     local destination
     local temporary
 
+    file="$(absolute_path "$file")"
     require_file "$file"
+    certificate="$(absolute_path "$certificate")"
     require_file "$certificate"
 
     destination="${OUTPUT:-${file}.pgp}"
 
     validate_output "$file" "$destination"
+    validate_output "$certificate" "$destination"
+    protect_log "$file" "$certificate" "$destination"
 
     if (( DRY_RUN == 1 )); then
         result encrypt planned "$destination"
         return
     fi
 
-    temporary="$(make_temp "$destination")"
-    rm -f -- "$temporary"
+    make_temp "$destination" temporary
 
     log INFO "Encrypting file"
 
@@ -469,20 +495,23 @@ decrypt_file() {
     local destination
     local temporary
 
+    file="$(absolute_path "$file")"
     require_file "$file"
+    key="$(absolute_path "$key")"
     require_file "$key"
 
     destination="${OUTPUT:-${file%.pgp}.decrypted}"
 
     validate_output "$file" "$destination"
+    validate_output "$key" "$destination"
+    protect_log "$file" "$key" "$destination"
 
     if (( DRY_RUN == 1 )); then
         result decrypt planned "$destination"
         return
     fi
 
-    temporary="$(make_temp "$destination")"
-    rm -f -- "$temporary"
+    make_temp "$destination" temporary
 
     log INFO "Decrypting file"
 
@@ -507,20 +536,23 @@ sign_file() {
     local destination
     local temporary
 
+    file="$(absolute_path "$file")"
     require_file "$file"
+    key="$(absolute_path "$key")"
     require_file "$key"
 
     destination="${OUTPUT:-${file}.sig}"
 
     validate_output "$file" "$destination"
+    validate_output "$key" "$destination"
+    protect_log "$file" "$key" "$destination"
 
     if (( DRY_RUN == 1 )); then
         result sign planned "$destination"
         return
     fi
 
-    temporary="$(make_temp "$destination")"
-    rm -f -- "$temporary"
+    make_temp "$destination" temporary
 
     log INFO "Creating detached signature"
 
@@ -545,9 +577,13 @@ verify_file() {
     local signature="$2"
     local certificate="$3"
 
+    file="$(absolute_path "$file")"
     require_file "$file"
+    signature="$(absolute_path "$signature")"
     require_file "$signature"
+    certificate="$(absolute_path "$certificate")"
     require_file "$certificate"
+    protect_log "$file" "$signature" "$certificate"
 
     if (( DRY_RUN == 1 )); then
         result verify planned "$file"
@@ -569,6 +605,7 @@ verify_file() {
 inspect_certificate() {
     local certificate="$1"
 
+    certificate="$(absolute_path "$certificate")"
     require_file "$certificate"
     require_sq
 
@@ -583,6 +620,7 @@ inspect_certificate() {
 fingerprint_certificate() {
     local certificate="$1"
 
+    certificate="$(absolute_path "$certificate")"
     require_file "$certificate"
     require_sq
 
@@ -591,12 +629,13 @@ fingerprint_certificate() {
         return
     fi
 
-    sq inspect "$certificate"
+    sq inspect "$certificate" | awk '/Fingerprint:/ {print; found=1} END {if (!found) exit 1}'
 }
 
 checksum_file() {
     local file="$1"
 
+    file="$(absolute_path "$file")"
     require_file "$file"
     require_command sha256sum
 
@@ -615,28 +654,33 @@ batch_encrypt() {
     local count=0
     local failures=0
 
+    directory="$(absolute_path "$directory")"
     require_directory "$directory"
+    certificate="$(absolute_path "$certificate")"
     require_file "$certificate"
 
     [[ -z "$OUTPUT" ]] ||
         die "$EXIT_USAGE" "--output is unsupported for batch operations"
 
+    (( DRY_RUN == 0 )) || die "$EXIT_USAGE" "Batch dry-run not supported"
+    local inventory
+    make_temp "$directory/.inventory" inventory
+    find "$directory" -maxdepth 1 -type f -print0 > "$inventory" ||
+        die "$EXIT_INPUT" "Directory discovery failed"
     while IFS= read -r -d '' file; do
-        [[ "$file" != *.pgp ]] || continue
+        [[ "$file" != *.pgp && "$file" != *.sig && "$file" != *.key && "$file" != *.pem ]] || continue
+        [[ ! "$file" -ef "$certificate" ]] || continue
 
         if (
+            TEMP_FILES=()
+            trap cleanup EXIT
             encrypt_file "$file" "$certificate"
         ); then
             ((count += 1))
         else
             ((failures += 1))
         fi
-    done < <(
-        find "$directory" \
-            -maxdepth 1 \
-            -type f \
-            -print0
-    )
+    done < "$inventory"
 
     log INFO "Encrypted files: $count"
     log INFO "Failed files: $failures"
@@ -652,28 +696,33 @@ batch_sign() {
     local count=0
     local failures=0
 
+    directory="$(absolute_path "$directory")"
     require_directory "$directory"
+    key="$(absolute_path "$key")"
     require_file "$key"
 
     [[ -z "$OUTPUT" ]] ||
         die "$EXIT_USAGE" "--output is unsupported for batch operations"
 
+    (( DRY_RUN == 0 )) || die "$EXIT_USAGE" "Batch dry-run not supported"
+    local inventory
+    make_temp "$directory/.inventory" inventory
+    find "$directory" -maxdepth 1 -type f -print0 > "$inventory" ||
+        die "$EXIT_INPUT" "Directory discovery failed"
     while IFS= read -r -d '' file; do
-        [[ "$file" != *.sig ]] || continue
+        [[ "$file" != *.pgp && "$file" != *.sig && "$file" != *.key && "$file" != *.pem ]] || continue
+        [[ ! "$file" -ef "$key" ]] || continue
 
         if (
+            TEMP_FILES=()
+            trap cleanup EXIT
             sign_file "$file" "$key"
         ); then
             ((count += 1))
         else
             ((failures += 1))
         fi
-    done < <(
-        find "$directory" \
-            -maxdepth 1 \
-            -type f \
-            -print0
-    )
+    done < "$inventory"
 
     log INFO "Signed files: $count"
     log INFO "Failed files: $failures"
@@ -686,10 +735,7 @@ show_info() {
     require_sq
 
     if (( JSON == 1 )); then
-        printf '{"program":"%s","version":"%s","sq_version":"%s"}\n' \
-            "$PROGRAM" \
-            "$VERSION" \
-            "$(json_escape "$(sq --version)")"
+        python3 -c 'import json,sys; print(json.dumps(dict(zip(("program","version","sq_version"),sys.argv[1:]))))' "$PROGRAM" "$VERSION" "$(sq --version)"
     else
         printf '%s %s\n' "$PROGRAM" "$VERSION"
         printf '%s\n' "$DESCRIPTION"
@@ -703,7 +749,11 @@ doctor() {
     local failures=0
     local command
 
-    printf '%s diagnostics\n' "$PROGRAM"
+    if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+        printf '\033[38;5;110m◆ %s / OPENPGP DIAGNOSTICS\033[0m\n' "$PROGRAM"
+    else
+        printf '%s diagnostics\n' "$PROGRAM"
+    fi
     printf '\n'
 
     for command in \
@@ -728,6 +778,7 @@ doctor() {
     printf '\n'
 
     if command -v sq >/dev/null 2>&1; then
+        require_sq
         sq --version
     fi
 
@@ -823,23 +874,19 @@ main() {
 
     local command="${POSITIONAL[0]:-help}"
     local -a arguments=()
+    if (( JSON )); then
+        require_command python3
+        case "$command" in inspect|fingerprint|checksum|doctor|help) die "$EXIT_USAGE" "JSON unsupported for this command";; esac
+    fi
+    if [[ -n "$LOG_FILE" ]]; then
+        case "$command" in generate|encrypt|decrypt|sign|verify) ;; *) die "$EXIT_USAGE" "Logging unsupported for this command";; esac
+    fi
 
     if (( ${#POSITIONAL[@]} > 1 )); then
         arguments=("${POSITIONAL[@]:1}")
     fi
 
-    if [[ -n "$LOG_FILE" ]]; then
-        require_parent "$LOG_FILE"
 
-        if [[ -L "$LOG_FILE" ]]; then
-            die "$EXIT_OUTPUT" "Refusing symbolic-link log path"
-        fi
-
-        touch -- "$LOG_FILE"
-        chmod 600 "$LOG_FILE"
-    fi
-
-    log DEBUG "Starting $PROGRAM $VERSION"
 
     case "$command" in
         info)
